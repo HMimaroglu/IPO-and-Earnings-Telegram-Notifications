@@ -46,7 +46,7 @@ NOTIFIED_FILE = 'notified_events.json'
 # TELEGRAM FUNCTIONS
 # =============================================================================
 
-def send_telegram_message(message: str) -> bool:
+def send_telegram_message(message: str, chat_id: str = None) -> bool:
     """Send a message via Telegram Bot API."""
     if TELEGRAM_BOT_TOKEN == 'YOUR_BOT_TOKEN_HERE':
         logger.warning("Telegram bot token not configured!")
@@ -55,7 +55,7 @@ def send_telegram_message(message: str) -> bool:
 
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
     payload = {
-        'chat_id': TELEGRAM_CHAT_ID,
+        'chat_id': chat_id or TELEGRAM_CHAT_ID,
         'text': message,
         'parse_mode': 'HTML'
     }
@@ -71,6 +71,150 @@ def send_telegram_message(message: str) -> bool:
     except Exception as e:
         logger.error(f"Error sending Telegram message: {e}")
         return False
+
+
+# File to track last processed update
+LAST_UPDATE_FILE = 'last_update_id.txt'
+
+
+def get_last_update_id() -> int:
+    """Get the last processed update ID."""
+    if os.path.exists(LAST_UPDATE_FILE):
+        try:
+            with open(LAST_UPDATE_FILE, 'r') as f:
+                return int(f.read().strip())
+        except Exception:
+            pass
+    return 0
+
+
+def save_last_update_id(update_id: int):
+    """Save the last processed update ID."""
+    try:
+        with open(LAST_UPDATE_FILE, 'w') as f:
+            f.write(str(update_id))
+    except Exception as e:
+        logger.error(f"Error saving update ID: {e}")
+
+
+def get_telegram_updates(offset: int = None) -> list:
+    """Get updates (incoming messages) from Telegram."""
+    if TELEGRAM_BOT_TOKEN == 'YOUR_BOT_TOKEN_HERE':
+        return []
+
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/getUpdates"
+    params = {'timeout': 30}
+    if offset:
+        params['offset'] = offset
+
+    try:
+        response = requests.get(url, params=params, timeout=35)
+        if response.status_code == 200:
+            data = response.json()
+            if data.get('ok'):
+                return data.get('result', [])
+    except Exception as e:
+        logger.error(f"Error getting updates: {e}")
+
+    return []
+
+
+def handle_command(command: str, chat_id: str):
+    """Handle incoming bot commands."""
+    command = command.lower().strip()
+
+    if command == '/ipo' or command == '/ipos':
+        logger.info(f"Handling /ipo command from chat {chat_id}")
+        send_telegram_message("Fetching IPO data...", chat_id)
+
+        ipos = scrape_nasdaq_ipos() or scrape_stockanalysis_ipos()
+
+        if ipos:
+            message = format_ipo_message(ipos)
+            send_telegram_message(message, chat_id)
+        else:
+            send_telegram_message("No upcoming IPOs found.", chat_id)
+
+    elif command == '/earnings' or command == '/earning':
+        logger.info(f"Handling /earnings command from chat {chat_id}")
+        send_telegram_message("Fetching earnings data (this may take a moment)...", chat_id)
+
+        earnings = scrape_yahoo_earnings() or scrape_investing_earnings()
+
+        if earnings:
+            message = format_earnings_message(earnings)
+            send_telegram_message(message, chat_id)
+        else:
+            send_telegram_message("No upcoming earnings found.", chat_id)
+
+    elif command == '/summary':
+        logger.info(f"Handling /summary command from chat {chat_id}")
+        send_telegram_message("Generating summary...", chat_id)
+
+        ipos = scrape_nasdaq_ipos() or scrape_stockanalysis_ipos()
+        earnings = scrape_yahoo_earnings()
+
+        message = f"<b>Market Events Summary</b>\n"
+        message += f"<i>{datetime.now().strftime('%B %d, %Y')}</i>\n\n"
+
+        if ipos:
+            message += f"<b>Upcoming IPOs ({len(ipos)})</b>\n"
+            for ipo in ipos[:10]:
+                message += f"  • {ipo.get('symbol', 'TBD')}: {ipo['company'][:25]} - {ipo.get('date', 'TBD')}\n"
+            message += "\n"
+        else:
+            message += "<b>IPOs:</b> None found\n\n"
+
+        if earnings:
+            message += f"<b>Upcoming Earnings ({len(earnings)})</b>\n"
+            shown = set()
+            for e in earnings[:10]:
+                key = e.get('symbol', e['company'])
+                if key not in shown:
+                    message += f"  • {e.get('symbol', 'N/A')}: {e.get('date', 'TBD')}\n"
+                    shown.add(key)
+        else:
+            message += "<b>Earnings:</b> None found\n"
+
+        send_telegram_message(message, chat_id)
+
+    elif command == '/help' or command == '/start':
+        help_message = """<b>IPO & Earnings Bot Commands</b>
+
+/ipo - Get upcoming IPOs
+/earnings - Get upcoming earnings reports
+/summary - Get a summary of both
+/help - Show this help message
+
+The bot also sends automatic notifications for new IPOs and earnings."""
+        send_telegram_message(help_message, chat_id)
+
+    else:
+        send_telegram_message("Unknown command. Use /help to see available commands.", chat_id)
+
+
+def process_updates():
+    """Process incoming Telegram updates."""
+    last_update_id = get_last_update_id()
+    updates = get_telegram_updates(offset=last_update_id + 1 if last_update_id else None)
+
+    for update in updates:
+        update_id = update.get('update_id', 0)
+
+        # Process message
+        message = update.get('message', {})
+        text = message.get('text', '')
+        chat_id = str(message.get('chat', {}).get('id', ''))
+
+        if text and chat_id:
+            # Check if it's a command
+            if text.startswith('/'):
+                handle_command(text.split()[0], chat_id)
+
+        # Save the update ID
+        if update_id > last_update_id:
+            last_update_id = update_id
+            save_last_update_id(update_id)
 
 # =============================================================================
 # WEB SCRAPING FUNCTIONS
@@ -473,13 +617,14 @@ def run_bot():
         logger.warning("=" * 50)
 
     # Send startup message
-    startup_msg = f"IPO & Earnings Bot Started\nChecking every {CHECK_INTERVAL // 3600} hours"
+    startup_msg = f"IPO & Earnings Bot Started\nCommands: /ipo /earnings /summary /help"
     send_telegram_message(startup_msg)
 
     # Initial check
     check_and_notify()
 
     last_daily_summary = None
+    last_scheduled_check = time.time()
 
     while True:
         try:
@@ -490,11 +635,14 @@ def run_bot():
                 send_daily_summary()
                 last_daily_summary = current_time.date()
 
-            logger.info(f"Sleeping for {CHECK_INTERVAL // 60} minutes...")
-            time.sleep(CHECK_INTERVAL)
+            # Process incoming commands (polls every ~30 seconds due to long polling)
+            process_updates()
 
-            # Regular check
-            check_and_notify()
+            # Check if it's time for scheduled notification check
+            if time.time() - last_scheduled_check >= CHECK_INTERVAL:
+                logger.info("Running scheduled check...")
+                check_and_notify()
+                last_scheduled_check = time.time()
 
         except KeyboardInterrupt:
             logger.info("Bot stopped by user")
@@ -502,7 +650,7 @@ def run_bot():
             break
         except Exception as e:
             logger.error(f"Error in main loop: {e}")
-            time.sleep(60)  # Wait a minute before retrying
+            time.sleep(10)  # Wait before retrying
 
 # =============================================================================
 # ENTRY POINT
